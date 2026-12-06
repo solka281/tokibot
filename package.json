@@ -1,0 +1,16 @@
+{
+  "name": "tokibot-mafia",
+  "version": "1.0.0",
+  "description": "Toki Bot - Мафия",
+  "type": "module",
+  "main": "bot.mjs",
+  "scripts": {
+    "start": "node bot.mjs",
+    "dev": "node --watch bot.mjs"
+  },
+  "keywords": ["toki", "bot", "mafia", "game"],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

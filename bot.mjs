@@ -1,0 +1,1003 @@
+/**
+ * Toki Bot - Мафия
+ * Полноценная игра в мафию через Toki Bot API
+ */
+
+import { TokiAPI, LongPoller, Buttons, Keyboard } from './toki-api.mjs';
+import { 
+  GameRoom, 
+  RoomManager, 
+  roomManager, 
+  ROLES, 
+  PHASES, 
+  MESSAGES 
+} from './game.mjs';
+
+// Токен из переменной окружения
+const TOKEN = process.env.TOKI_BOT_TOKEN;
+
+if (!TOKEN) {
+  console.error('Error: TOKI_BOT_TOKEN not set in environment');
+  process.exit(1);
+}
+
+// API клиент
+const api = new TokiAPI(TOKEN);
+
+// Хранилище состояний пользователей
+const userStates = new Map(); // userId -> { state, data }
+
+// Состояния
+const STATES = {
+  MAIN_MENU: 'main_menu',
+  IN_ROOM: 'in_room',
+  GAME_VOTING: 'game_voting',
+  GAME_NIGHT: 'game_night',
+  WAITING_ROLE: 'waiting_role',
+};
+
+// Эмодзи для игры
+const EMOJI = {
+  // Роли
+  [ROLES.MAFIA]: '🔫',
+  [ROLES.DON]: '🎩',
+  [ROLES.CITIZEN]: '👤',
+  [ROLES.DOCTOR]: '💊',
+  [ROLES.SHERIFF]: '🔍',
+  [ROLES.HOOKER]: '💋',
+  
+  // Статусы
+  ALIVE: '✅',
+  DEAD: '💀',
+  
+  // Действия
+  KILL: '🔪',
+  HEAL: '💉',
+  CHECK: '🔎',
+  BLOCK: '🚫',
+  
+  // Разное
+  NEW: '🆕',
+  LIST: '📋',
+  DOOR: '🚪',
+  KEY: '🔑',
+  PLAY: '▶️',
+  STOP: '⏹️',
+  USERS: '👥',
+  CLOCK: '⏰',
+  MOON: '🌙',
+  SUN: '☀️',
+  SKULL: '💀',
+  TROPHY: '🏆',
+};
+
+/**
+ * Обработка команды /start
+ */
+async function handleStart(update) {
+  const { user, chat_id } = update;
+  
+  const keyboard = new Keyboard()
+    .callback(`${EMOJI.NEW} Создать комнату`, 'room_create')
+    .newRow()
+    .callback(`${EMOJI.LIST} Список комнат`, 'room_list')
+    .newRow()
+    .callback(`${EMOJI.KEY} Войти по коду`, 'room_join_code')
+    .build();
+  
+  await api.sendMessageWithButtons(
+    chat_id,
+    `🎲 *Добро пожаловать в МАФИЮ!*\n\n` +
+    `Это классическая игра в мафию.\n\n` +
+    `*Доступные роли:*\n` +
+    `${EMOJI[ROLES.MAFIA]} Мафия — убивает ночью\n` +
+    `${EMOJI[ROLES.DON]} Дон — глава мафии, проверяет на шерифа\n` +
+    `${EMOJI[ROLES.CITIZEN]} Мирный житель — голосует днём\n` +
+    `${EMOJI[ROLES.DOCTOR]} Доктор — спасает от убийства\n` +
+    `${EMOJI[ROLES.SHERIFF]} Шериф — проверяет игроков ночью\n` +
+    `${EMOJI[ROLES.HOOKER]} Любовница — блокирует игрока\n\n` +
+    `Минимум игроков: 4\n` +
+    `Максимум игроков: 12`,
+    keyboard,
+    { parse_mode: 'Markdown' }
+  );
+  
+  userStates.set(user.id, { state: STATES.MAIN_MENU, data: {} });
+}
+
+/**
+ * Обработка команды /help
+ */
+async function handleHelp(update) {
+  const { chat_id } = update;
+  
+  await api.sendMessage(
+    chat_id,
+    `📖 *Правила игры МАФИЯ*\n\n` +
+    `*Цель игры:*\n` +
+    `• Город должен найти и казнить всю мафию\n` +
+    `• Мафия должна убить всех мирных жителей\n\n` +
+    `*Ход игры:*\n` +
+    `1. День — обсуждение и голосование\n` +
+    `2. Ночь — специальные действия ролей\n\n` +
+    `*Роли:*\n` +
+    `${EMOJI[ROLES.MAFIA]} *Мафия* — выбирает жертву ночью\n` +
+    `${EMOJI[ROLES.DON]} *Дон* — знает мафию, проверяет на шерифа\n` +
+    `${EMOJI[ROLES.CITIZEN]} *Мирный* — голосует на суде\n` +
+    `${EMOJI[ROLES.DOCTOR]} *Доктор* — спасает одного игрока за ночь\n` +
+    `${EMOJI[ROLES.SHERIFF]} *Шериф* — проверяет игроков на мафию\n` +
+    `${EMOJI[ROLES.HOOKER]} *Любовница* — блокирует действие игрока\n\n` +
+    `*Команды бота:*\n` +
+    `/start — Главное меню\n` +
+    `/help — Правила игры\n` +
+    `/leave — Выйти из комнаты`,
+    { parse_mode: 'Markdown' }
+  );
+}
+
+/**
+ * Обработка команды /leave
+ */
+async function handleLeave(update) {
+  const { user, chat_id } = update;
+  
+  const result = roomManager.leaveRoom(user.id);
+  
+  if (result.success) {
+    await api.sendMessage(chat_id, `${EMOJI.DOOR} Вы вышли из комнаты.`);
+    userStates.set(user.id, { state: STATES.MAIN_MENU, data: {} });
+  } else {
+    await api.sendMessage(chat_id, `❌ ${result.error}`);
+  }
+}
+
+/**
+ * Создание комнаты
+ */
+async function handleCreateRoom(update) {
+  const { user, chat_id } = update;
+  
+  const keyboard = new Keyboard()
+    .callback('🔓 Публичная', 'room_create_public')
+    .newRow()
+    .callback('🔒 Приватная', 'room_create_private')
+    .newRow()
+    .callback('❌ Отмена', 'cancel')
+    .build();
+  
+  await api.sendMessageWithButtons(
+    chat_id,
+    '🏠 *Создание комнаты*\n\nВыберите тип комнаты:',
+    keyboard
+  );
+}
+
+/**
+ * Создание публичной комнаты
+ */
+async function handleCreatePublicRoom(update, userId, chatId) {
+  const result = roomManager.createRoom(
+    userId,
+    update.user.name,
+    update.user.username,
+    false
+  );
+  
+  if (!result.success) {
+    await api.sendMessage(chatId, `❌ ${result.error}`);
+    return;
+  }
+  
+  userStates.set(userId, { state: STATES.IN_ROOM, data: { roomId: result.room.roomId } });
+  
+  await sendRoomInfo(chatId, result.room, userId);
+}
+
+/**
+ * Создание приватной комнаты
+ */
+async function handleCreatePrivateRoom(update, userId, chatId) {
+  const result = roomManager.createRoom(
+    userId,
+    update.user.name,
+    update.user.username,
+    true
+  );
+  
+  if (!result.success) {
+    await api.sendMessage(chatId, `❌ ${result.error}`);
+    return;
+  }
+  
+  userStates.set(userId, { state: STATES.IN_ROOM, data: { roomId: result.room.roomId } });
+  
+  await sendRoomInfo(chatId, result.room, userId, true);
+}
+
+/**
+ * Отправка информации о комнате
+ */
+async function sendRoomInfo(chatId, room, userId, showCode = false) {
+  const info = room.getInfo();
+  const isOwner = info.owner.id === userId;
+  
+  let text = `🏠 *Комната*\n\n`;
+  
+  if (showCode && room.code) {
+    text += `🔑 *Код для входа:* \`${room.code}\`\n\n`;
+  }
+  
+  text += `*Игроки (${info.players.length}/${room.maxPlayers}):*\n`;
+  
+  for (const player of info.players) {
+    const ownerIcon = player.isOwner ? ' 👑' : '';
+    const deadIcon = !player.isAlive ? ` ${EMOJI.DEAD}` : '';
+    text += `• ${player.name}${ownerIcon}${deadIcon}\n`;
+  }
+  
+  const keyboard = new Keyboard();
+  
+  if (isOwner && room.phase === PHASES.WAITING) {
+    if (room.canStart()) {
+      keyboard.callback(`${EMOJI.PLAY} Начать игру`, 'game_start');
+      keyboard.newRow();
+    }
+    keyboard.callback(`${EMOJI.USERS} Кикнуть игрока`, 'room_kick_menu');
+    keyboard.newRow();
+  }
+  
+  keyboard.callback(`${EMOJI.DOOR} Выйти`, 'room_leave');
+  
+  await api.sendMessageWithButtons(chatId, text, keyboard.build());
+}
+
+/**
+ * Меню кика игроков
+ */
+async function showKickMenu(chatId, room, userId) {
+  if (room.ownerId !== userId) {
+    await api.sendMessage(chatId, '❌ Только владелец может кикать игроков.');
+    return;
+  }
+  
+  const players = Array.from(room.players.values())
+    .filter(p => p.userId !== userId);
+  
+  if (players.length === 0) {
+    await api.sendMessage(chatId, '❌ Нет игроков для кика.');
+    return;
+  }
+  
+  const keyboard = new Keyboard();
+  
+  for (const player of players) {
+    keyboard.callback(`❌ ${player.name}`, `kick_${player.userId}`);
+    keyboard.newRow();
+  }
+  
+  keyboard.callback('🔙 Назад', 'room_back');
+  
+  await api.sendMessageWithButtons(
+    chatId,
+    '👤 Выберите игрока для кика:',
+    keyboard.build()
+  );
+}
+
+/**
+ * Кик игрока
+ */
+async function handleKickPlayer(update, kickerId, targetId, chatId) {
+  const room = roomManager.getUserRoom(kickerId);
+  
+  if (!room) {
+    await api.sendMessage(chatId, '❌ Вы не в комнате.');
+    return;
+  }
+  
+  const result = roomManager.kickPlayer(kickerId, targetId);
+  
+  if (result.success) {
+    await api.sendMessage(chatId, `✅ ${result.kickedName} был исключён из комнаты.`);
+    
+    // Уведомляем кикнутого
+    const targetRoom = roomManager.getUserRoom(targetId);
+    if (!targetRoom) {
+      // Отправляем уведомление кикнутому в ЛС
+      await api.sendMessage(targetId, `❌ Вас исключили из комнаты.`);
+    }
+  } else {
+    await api.sendMessage(chatId, `❌ ${result.error}`);
+  }
+}
+
+/**
+ * Список публичных комнат
+ */
+async function handleRoomList(update) {
+  const { chat_id } = update;
+  const rooms = roomManager.getPublicRooms();
+  
+  if (rooms.length === 0) {
+    await api.sendMessage(
+      chat_id,
+      `${EMOJI.LIST} *Список комнат*\n\nНет открытых публичных комнат. Создайте свою!`
+    );
+    return;
+  }
+  
+  let text = `${EMOJI.LIST} *Список публичных комнат*\n\n`;
+  const keyboard = new Keyboard();
+  
+  for (const room of rooms.slice(0, 8)) {
+    const playerCount = room.players.length;
+    const status = room.phase === PHASES.WAITING ? '⏳' : '🎮';
+    text += `${status} ${room.owner.name} — ${playerCount} игроков\n`;
+    keyboard.callback(
+      `${status} ${room.owner.name} (${playerCount})`,
+      `join_${room.id}`
+    );
+    keyboard.newRow();
+  }
+  
+  keyboard.callback('🔙 Назад', 'main_menu');
+  
+  await api.sendMessageWithButtons(chat_id, text, keyboard.build());
+}
+
+/**
+ * Вход по коду
+ */
+async function handleJoinByCode(update) {
+  const { chat_id } = update;
+  
+  userStates.set(update.user.id, { state: 'waiting_code', data: {} });
+  
+  await api.sendMessage(
+    chat_id,
+    `${EMOJI.KEY} *Вход по коду*\n\nВведите код приватной комнаты:`
+  );
+}
+
+/**
+ * Присоединение к комнате
+ */
+async function handleJoinRoom(update, roomId, userId, chatId) {
+  const result = roomManager.joinRoom(
+    userId,
+    update.user.name,
+    update.user.username,
+    roomId
+  );
+  
+  if (!result.success) {
+    await api.sendMessage(chatId, `❌ ${result.error}`);
+    return;
+  }
+  
+  userStates.set(userId, { state: STATES.IN_ROOM, data: { roomId: result.room.roomId } });
+  
+  await api.sendMessage(chatId, `✅ Вы вошли в комнату!`);
+  await sendRoomInfo(chatId, result.room, userId);
+}
+
+/**
+ * Начало игры
+ */
+async function handleStartGame(update, userId, chatId) {
+  const room = roomManager.getUserRoom(userId);
+  
+  if (!room) {
+    await api.sendMessage(chatId, '❌ Вы не в комнате.');
+    return;
+  }
+  
+  if (room.ownerId !== userId) {
+    await api.sendMessage(chatId, '❌ Только владелец может начать игру.');
+    return;
+  }
+  
+  const result = room.startGame();
+  
+  if (!result.success) {
+    await api.sendMessage(chatId, `❌ ${result.error}`);
+    return;
+  }
+  
+  // Отправляем каждому игроку его роль
+  for (const [playerId, player] of room.players) {
+    const roleInfo = room.getPlayerRoleInfo(playerId);
+    let roleText = `🎭 *Ваша роль: ${roleInfo.roleName}*\n\n`;
+    
+    // Описание роли
+    switch (player.role) {
+      case ROLES.MAFIA:
+        roleText += 'Вы — мафия. Ночью выбирайте жертву для убийства.';
+        break;
+      case ROLES.DON:
+        roleText += 'Вы — Дон мафии. Ночью выбирайте жертву и проверяйте игроков на шерифа.';
+        break;
+      case ROLES.CITIZEN:
+        roleText += 'Вы — мирный житель. Голосуйте днём, чтобы найти мафию.';
+        break;
+      case ROLES.DOCTOR:
+        roleText += 'Вы — доктор. Ночью спасайте игроков от убийства мафии.';
+        break;
+      case ROLES.SHERIFF:
+        roleText += 'Вы — шериф. Ночью проверяйте игроков на принадлежность к мафии.';
+        break;
+      case ROLES.HOOKER:
+        roleText += 'Вы — любовница. Ночью блокируйте игрока, лишая его действия.';
+        break;
+    }
+    
+    // Если мафия, показываем соратников
+    if (roleInfo.teammates && roleInfo.teammates.length > 0) {
+      roleText += `\n\n🔫 *Ваши соратники:*\n`;
+      for (const mate of roleInfo.teammates) {
+        roleText += `• ${mate.name} (${MESSAGES.RU[mate.role]})\n`;
+      }
+    }
+    
+    await api.sendMessage(playerId, roleText);
+  }
+  
+  // Уведомляем о начале дня
+  await broadcastGameStatus(room, chatId);
+}
+
+/**
+ * Рассылка статуса игры всем игрокам
+ */
+async function broadcastGameStatus(room, excludeChatId = null) {
+  const alivePlayers = room.getAlivePlayers();
+  const deadPlayers = room.getDeadPlayers();
+  
+  for (const [playerId, player] of room.players) {
+    if (playerId === excludeChatId) continue;
+    
+    let text = '';
+    const keyboard = new Keyboard();
+    
+    if (room.phase === PHASES.DAY_DISCUSSION) {
+      text = `${EMOJI.SUN} *День ${room.day} — Обсуждение*\n\n`;
+      text += `*Живые игроки (${alivePlayers.length}):*\n`;
+      for (const p of alivePlayers) {
+        text += `• ${p.name}\n`;
+      }
+      
+      if (deadPlayers.length > 0) {
+        text += `\n*Погибшие:*\n`;
+        for (const p of deadPlayers) {
+          text += `${EMOJI.DEAD} ${p.name} — ${MESSAGES.RU[p.role]}\n`;
+        }
+      }
+      
+      text += `\n⏰ Обсудите, кто может быть мафией!`;
+      
+      if (player.isAlive) {
+        keyboard.callback('🗳️ Начать голосование', 'vote_start').newRow();
+      }
+    } else if (room.phase === PHASES.DAY_VOTING) {
+      text = `${EMOJI.SUN} *День ${room.day} — Голосование*\n\n`;
+      text += `Выберите игрока для казни:\n\n`;
+      
+      for (const p of alivePlayers) {
+        if (p.userId !== player.userId && p.isAlive) {
+          const votes = p.votes || 0;
+          keyboard.callback(`${p.name} (${votes})`, `vote_${p.userId}`).newRow();
+        }
+      }
+      
+      keyboard.callback('✅ Завершить голосование', 'vote_end').newRow();
+      keyboard.callback('❌ Пропустить', 'vote_skip');
+    } else if (room.phase === PHASES.NIGHT) {
+      if (player.isAlive && player.role !== ROLES.CITIZEN) {
+        text = `${EMOJI.MOON} *Ночь ${room.day}*\n\n`;
+        text += `Ваша роль: ${EMOJI[player.role]} ${MESSAGES.RU[player.role]}\n\n`;
+        text += `Выберите цель для действия:\n`;
+        
+        for (const p of alivePlayers) {
+          if (p.userId !== player.userId) {
+            keyboard.callback(`${p.name}`, `night_${p.userId}`).newRow();
+          }
+        }
+        
+        keyboard.callback('✅ Пропустить ход', 'night_skip').newRow();
+        keyboard.callback('🌅 Завершить ночь', 'night_end');
+      } else {
+        text = `${EMOJI.MOON} *Ночь ${room.day}*\n\n`;
+        text += `Спите спокойно... Или нет? 😈`;
+        
+        // Для мирных жителей показываем кнопку завершения
+        if (player.isAlive) {
+          keyboard.callback('🌅 Завершить ночь', 'night_end');
+        }
+      }
+    }
+    
+    await api.sendMessageWithButtons(playerId, text, keyboard.build());
+  }
+}
+
+/**
+ * Обработка голосования
+ */
+async function handleVote(update, voterId, targetId) {
+  const room = roomManager.getUserRoom(voterId);
+  
+  if (!room || room.phase !== PHASES.DAY_VOTING) {
+    await api.answerCallback(update.id, '❌ Сейчас не время для голосования');
+    return;
+  }
+  
+  const result = room.vote(voterId, targetId);
+  
+  if (result.success) {
+    await api.answerCallback(update.id, `✅ Голос записан`);
+    
+    // Проверяем, все ли проголосовали
+    const alivePlayers = room.getAlivePlayers();
+    const votedCount = alivePlayers.filter(p => p.votedFor).length;
+    
+    if (votedCount === alivePlayers.length) {
+      // Все проголосовали - завершаем
+      const voteResult = room.endVoting();
+      
+      if (voteResult.executed) {
+        await broadcastMessage(room, 
+          `${EMOJI.SKULL} ${voteResult.executed.name} был казнён!\n` +
+          `Роль: ${MESSAGES.RU[voteResult.executed.role]}`
+        );
+      } else {
+        await broadcastMessage(room, 'Голосование не выявило жертву. Никто не казнён.');
+      }
+      
+      if (voteResult.gameOver) {
+        await handleGameOver(room, voteResult.winner);
+      } else {
+        // Переход к ночи
+        room.startNight();
+        await broadcastMessage(room, `${EMOJI.MOON} Наступает ночь...`);
+        await broadcastGameStatus(room);
+      }
+    }
+  } else {
+    await api.answerCallback(update.id, `❌ ${result.error}`);
+  }
+}
+
+/**
+ * Начало голосования
+ */
+async function handleStartVoting(update, userId) {
+  const room = roomManager.getUserRoom(userId);
+  
+  if (!room) {
+    await api.answerCallback(update.id, '❌ Вы не в игре');
+    return;
+  }
+  
+  const result = room.startVoting();
+  
+  if (result.success) {
+    await broadcastMessage(room, `${EMOJI.SUN} Начинается голосование!`);
+    await broadcastGameStatus(room);
+  }
+}
+
+/**
+ * Завершение голосования
+ */
+async function handleEndVoting(update, userId) {
+  const room = roomManager.getUserRoom(userId);
+  
+  if (!room) {
+    return;
+  }
+  
+  const voteResult = room.endVoting();
+  
+  if (voteResult.executed) {
+    await broadcastMessage(room, 
+      `${EMOJI.SKULL} ${voteResult.executed.name} был казнён!\n` +
+      `Роль: ${MESSAGES.RU[voteResult.executed.role]}`
+    );
+  } else {
+    await broadcastMessage(room, 'Голосование не выявило жертву.');
+  }
+  
+  if (voteResult.gameOver) {
+    await handleGameOver(room, voteResult.winner);
+  } else {
+    room.startNight();
+    await broadcastMessage(room, `${EMOJI.MOON} Наступает ночь...`);
+    await broadcastGameStatus(room);
+  }
+}
+
+/**
+ * Завершение ночи
+ */
+async function handleEndNight(update, userId) {
+  const room = roomManager.getUserRoom(userId);
+  
+  if (!room || room.phase !== PHASES.NIGHT) {
+    await api.answerCallback(update.id, '❌ Сейчас не ночь');
+    return;
+  }
+  
+  const nightResult = room.endNight();
+  
+  // Утреннее объявление
+  let morningText = `${EMOJI.SUN} *Наступает день ${room.day}*\n\n`;
+  
+  if (nightResult.killed) {
+    morningText += `${EMOJI.SKULL} ${nightResult.killed.name} был убит ночью!\n`;
+    morningText += `Роль: ${MESSAGES.RU[nightResult.killed.role]}\n`;
+  } else if (nightResult.saved) {
+    morningText += `💊 Кто-то был спасён доктором этой ночью!\n`;
+  } else {
+    morningText += `Тихая ночь — никто не пострадал.\n`;
+  }
+  
+  if (nightResult.blocked && nightResult.blocked.length > 0) {
+    morningText += `\n🚫 Заблокированы: ${nightResult.blocked.map(p => p.name).join(', ')}\n`;
+  }
+  
+  if (nightResult.gameOver) {
+    await broadcastMessage(room, morningText);
+    await handleGameOver(room, nightResult.winner);
+  } else {
+    await broadcastMessage(room, morningText);
+    await broadcastGameStatus(room);
+  }
+  
+  await api.answerCallback(update.id);
+}
+
+/**
+ * Ночное действие
+ */
+async function handleNightAction(update, actorId, targetId) {
+  const room = roomManager.getUserRoom(actorId);
+  
+  if (!room || room.phase !== PHASES.NIGHT) {
+    await api.answerCallback(update.id, '❌ Сейчас не ночь');
+    return;
+  }
+  
+  const player = room.players.get(actorId);
+  if (!player || !player.isAlive) {
+    await api.answerCallback(update.id, '❌ Вы не можете действовать');
+    return;
+  }
+  
+  let action;
+  switch (player.role) {
+    case ROLES.MAFIA:
+    case ROLES.DON:
+      action = 'mafia_kill';
+      break;
+    case ROLES.DOCTOR:
+      action = 'doctor_heal';
+      break;
+    case ROLES.SHERIFF:
+      action = 'sheriff_check';
+      break;
+    case ROLES.HOOKER:
+      action = 'hooker_block';
+      break;
+    default:
+      await api.answerCallback(update.id, '❌ У вас нет ночных действий');
+      return;
+  }
+  
+  const result = room.nightAction(actorId, action, targetId);
+  
+  if (result.success) {
+    const target = room.players.get(targetId);
+    await api.answerCallback(update.id, `✅ Действие на ${target?.name || 'игрока'} выполнено`);
+    
+    // Для шерифа показываем результат проверки
+    if (player.role === ROLES.SHERIFF) {
+      const checkResult = room.sheriffChecks.get(targetId);
+      if (checkResult) {
+        await api.sendMessage(actorId, 
+          `🔍 *Результат проверки:*\n${target.name} — ` +
+          (checkResult === 'mafia' ? '🔴 МАФИЯ!' : '🟢 Мирный житель')
+        );
+      }
+    }
+    
+    // Для Дона показываем результат проверки на шерифа
+    if (player.role === ROLES.DON) {
+      const donResult = room.donCheck(actorId, targetId);
+      if (donResult.success) {
+        await api.sendMessage(actorId,
+          `🔍 *Результат проверки:*\n${target.name} — ` +
+          (donResult.isSheriff ? '🔴 ШЕРИФ!' : '🟢 Не шериф')
+        );
+      }
+    }
+    
+    // Проверяем, все ли с ночными действиями выполнили их
+    const nightActors = room.getAlivePlayers().filter(
+      p => p.role !== ROLES.CITIZEN && p.role !== ROLES.MAFIA || p.role === ROLES.DON
+    );
+    const actedCount = nightActors.filter(p => p.nightAction).length;
+    
+    // Для мафии - проверяем, выбрал ли кто-то цель
+    const mafiaActors = room.getMafiaPlayers();
+    const mafiaActed = mafiaActors.some(p => p.nightAction);
+    
+    // Упрощённое завершение ночи - после действия любого активного игрока
+    // В полной версии нужен таймер или явное подтверждение
+    
+  } else {
+    await api.answerCallback(update.id, `❌ ${result.error}`);
+  }
+}
+
+/**
+ * Рассылка сообщения всем игрокам
+ */
+async function broadcastMessage(room, message) {
+  for (const playerId of room.players.keys()) {
+    await api.sendMessage(playerId, message);
+  }
+}
+
+/**
+ * Обработка окончания игры
+ */
+async function handleGameOver(room, winner) {
+  room.phase = PHASES.GAME_OVER;
+  
+  let text = `${EMOJI.TROPHY} *Игра окончена!*\n\n`;
+  
+  if (winner === 'mafia') {
+    text += '🔴 *МАФИЯ ПОБЕДИЛА!*\n\n';
+  } else {
+    text += '🟢 *ГОРОД ПОБЕДИЛ!*\n\n';
+  }
+  
+  text += '*Роли игроков:*\n';
+  
+  for (const player of room.players.values()) {
+    const status = player.isAlive ? EMOJI.ALIVE : EMOJI.DEAD;
+    text += `${status} ${player.name} — ${MESSAGES.RU[player.role]}\n`;
+  }
+  
+  await broadcastMessage(room, text);
+  
+  // Очищаем комнату
+  for (const playerId of room.players.keys()) {
+    userStates.set(playerId, { state: STATES.MAIN_MENU, data: {} });
+  }
+  
+  roomManager.rooms.delete(room.roomId);
+}
+
+/**
+ * Обработка callback-кнопок
+ */
+async function handleCallback(update) {
+  const { user, chat_id, data } = update;
+  const userId = user.id;
+  
+  // Парсим действие
+  const parts = data.split('_');
+  const action = parts[0];
+  const args = parts.slice(1).join('_');
+  
+  console.log(`Callback: ${data} from user ${userId}`);
+  
+  // Ответ на callback (без текста)
+  await api.answerCallback(update.id);
+  
+  switch (data) {
+    case 'main_menu':
+      await handleStart(update);
+      break;
+      
+    case 'room_create':
+      await handleCreateRoom(update);
+      break;
+      
+    case 'room_create_public':
+      await handleCreatePublicRoom(update, userId, chat_id);
+      break;
+      
+    case 'room_create_private':
+      await handleCreatePrivateRoom(update, userId, chat_id);
+      break;
+      
+    case 'room_list':
+      await handleRoomList(update);
+      break;
+      
+    case 'room_join_code':
+      await handleJoinByCode(update);
+      break;
+      
+    case 'room_leave':
+      await handleLeave(update);
+      break;
+      
+    case 'room_kick_menu':
+      const kickRoom = roomManager.getUserRoom(userId);
+      if (kickRoom) {
+        await showKickMenu(chat_id, kickRoom, userId);
+      }
+      break;
+      
+    case 'room_back':
+      const backRoom = roomManager.getUserRoom(userId);
+      if (backRoom) {
+        await sendRoomInfo(chat_id, backRoom, userId);
+      }
+      break;
+      
+    case 'game_start':
+      await handleStartGame(update, userId, chat_id);
+      break;
+      
+    case 'vote_start':
+      await handleStartVoting(update, userId);
+      break;
+      
+    case 'vote_end':
+      await handleEndVoting(update, userId);
+      break;
+      
+    case 'vote_skip':
+      // Пропуск голосования
+      break;
+      
+    case 'night_skip':
+      // Пропуск ночного действия
+      await api.answerCallback(update.id, '⏭️ Ход пропущен');
+      break;
+      
+    case 'night_end':
+      // Завершение ночи вручную
+      await handleEndNight(update, userId);
+      break;
+      
+    case 'cancel':
+      await handleStart(update);
+      break;
+      
+    default:
+      // Обработка составных действий
+      if (action === 'join') {
+        await handleJoinRoom(update, args, userId, chat_id);
+      } else if (action === 'kick') {
+        await handleKickPlayer(update, userId, args, chat_id);
+        const room = roomManager.getUserRoom(userId);
+        if (room) {
+          await sendRoomInfo(chat_id, room, userId);
+        }
+      } else if (action === 'vote') {
+        await handleVote(update, userId, args);
+      } else if (action === 'night') {
+        await handleNightAction(update, userId, args);
+      }
+  }
+}
+
+/**
+ * Обработка текстовых сообщений
+ */
+async function handleMessage(update) {
+  const { user, chat_id, text } = update;
+  const userId = user.id;
+  
+  console.log(`Message: ${text} from user ${userId}`);
+  
+  // Команды
+  if (text.startsWith('/')) {
+    const command = text.split(' ')[0];
+    
+    switch (command) {
+      case '/start':
+        await handleStart(update);
+        return;
+      case '/help':
+        await handleHelp(update);
+        return;
+      case '/leave':
+        await handleLeave(update);
+        return;
+    }
+  }
+  
+  // Проверяем состояние пользователя
+  const state = userStates.get(userId);
+  
+  if (state?.state === 'waiting_code') {
+    // Ввод кода приватной комнаты
+    const result = roomManager.joinRoom(userId, user.name, user.username, text);
+    
+    if (result.success) {
+      userStates.set(userId, { state: STATES.IN_ROOM, data: { roomId: result.room.roomId } });
+      await api.sendMessage(chat_id, '✅ Вы вошли в комнату!');
+      await sendRoomInfo(chat_id, result.room, userId, true);
+    } else {
+      await api.sendMessage(chat_id, `❌ ${result.error}`);
+    }
+    
+    return;
+  }
+  
+  // Если игрок в комнате во время обсуждения
+  const room = roomManager.getUserRoom(userId);
+  if (room && room.phase === PHASES.DAY_DISCUSSION) {
+    // Можно добавить логику чата между игроками
+    // Но в текущей версии просто игнорируем
+  }
+}
+
+/**
+ * Обработка события блокировки
+ */
+async function handleBlocked(update) {
+  const { user_id } = update;
+  console.log(`User ${user_id} blocked the bot`);
+  
+  // Удаляем пользователя из комнаты, если он в ней
+  roomManager.leaveRoom(user_id);
+  userStates.delete(user_id);
+}
+
+/**
+ * Главная функция
+ */
+async function main() {
+  console.log('Starting Toki Mafia Bot...');
+  
+  // Получаем информацию о боте
+  const meResult = await api.getMe();
+  
+  if (!meResult.ok) {
+    console.error('Failed to get bot info:', meResult.error);
+    process.exit(1);
+  }
+  
+  console.log(`Bot: @${meResult.data.username}`);
+  
+  // Устанавливаем команды
+  await api.setCommands([
+    { command: 'start', description: 'Главное меню' },
+    { command: 'help', description: 'Правила игры' },
+    { command: 'leave', description: 'Выйти из комнаты' }
+  ]);
+  
+  console.log('Commands registered');
+  
+  // Обработчики обновлений
+  const handlers = {
+    message: handleMessage,
+    callback: handleCallback,
+    blocked: handleBlocked,
+    unblocked: async (update) => {
+      console.log(`User ${update.user_id} unblocked the bot`);
+    }
+  };
+  
+  // Запуск long polling
+  const poller = new LongPoller(api, handlers);
+  
+  // Обработка завершения
+  process.on('SIGINT', () => {
+    console.log('\nStopping...');
+    poller.stop();
+    process.exit(0);
+  });
+  
+  console.log('Bot is listening...');
+  await poller.start();
+}
+
+main().catch(console.error);
