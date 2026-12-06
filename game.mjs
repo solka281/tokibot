@@ -108,11 +108,6 @@ export class GameRoom {
     this.code = isPrivate ? this.generateCode() : null;
     
     this.players = new Map(); // userId -> Player
-    this.ownerName = ownerName;
-    this.ownerUsername = ownerUsername;
-    
-    // Добавляем владельца как игрока
-    this.addPlayer(ownerId, ownerName, ownerUsername);
     
     // Состояние игры
     this.phase = PHASES.WAITING;
@@ -130,6 +125,10 @@ export class GameRoom {
     this.dayDuration = 120;    // секунды на обсуждение
     this.votingDuration = 60;  // секунды на голосование
     this.nightDuration = 60;   // секунды на ночь
+    
+    // Добавляем владельца как игрока ПОСЛЕ полной инициализации
+    const owner = new Player(ownerId, ownerName, ownerUsername);
+    this.players.set(ownerId, owner);
   }
 
   generateCode() {
