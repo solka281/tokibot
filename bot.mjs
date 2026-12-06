@@ -27,6 +27,9 @@ const api = new TokiAPI(TOKEN);
 // Хранилище состояний пользователей
 const userStates = new Map(); // userId -> { state, data }
 
+// Хранилище последних сообщений для удаления
+const lastMessages = new Map(); // userId -> messageId
+
 // Состояния
 const STATES = {
   MAIN_MENU: 'main_menu',
@@ -69,13 +72,48 @@ const EMOJI = {
   SUN: '☀️',
   SKULL: '💀',
   TROPHY: '🏆',
+  REFRESH: '🔄',
+  BACK: '🔙',
 };
+
+/**
+ * Отправить сообщение и сохранить ID для последующего удаления
+ */
+async function sendAndSave(chatId, text, keyboard = null, options = {}) {
+  let result;
+  if (keyboard) {
+    result = await api.sendMessageWithButtons(chatId, text, keyboard, options);
+  } else {
+    result = await api.sendMessage(chatId, text, options);
+  }
+  
+  if (result.ok && result.data?.id) {
+    lastMessages.set(chatId, result.data.id);
+  }
+  
+  return result;
+}
+
+/**
+ * Удалить предыдущее сообщение пользователя
+ */
+async function deleteLastMessage(chatId) {
+  const lastMsgId = lastMessages.get(chatId);
+  if (lastMsgId) {
+    await api.deleteMessage(lastMsgId);
+    lastMessages.delete(chatId);
+  }
+}
 
 /**
  * Обработка команды /start
  */
-async function handleStart(update) {
+async function handleStart(update, deletePrevious = true) {
   const { user, chat_id } = update;
+  
+  if (deletePrevious) {
+    await deleteLastMessage(chat_id);
+  }
   
   const keyboard = new Keyboard()
     .callback(`${EMOJI.NEW} Создать комнату`, 'room_create')
@@ -83,9 +121,11 @@ async function handleStart(update) {
     .callback(`${EMOJI.LIST} Список комнат`, 'room_list')
     .newRow()
     .callback(`${EMOJI.KEY} Войти по коду`, 'room_join_code')
+    .newRow()
+    .callback('❓ Помощь', 'help')
     .build();
   
-  await api.sendMessageWithButtons(
+  await sendAndSave(
     chat_id,
     `🎲 *Добро пожаловать в МАФИЮ!*\n\n` +
     `Это классическая игра в мафию.\n\n` +
@@ -106,12 +146,18 @@ async function handleStart(update) {
 }
 
 /**
- * Обработка команды /help
+ * Обработка помощи
  */
 async function handleHelp(update) {
   const { chat_id } = update;
   
-  await api.sendMessage(
+  await deleteLastMessage(chat_id);
+  
+  const keyboard = new Keyboard()
+    .callback(`${EMOJI.BACK} Назад`, 'main_menu')
+    .build();
+  
+  await sendAndSave(
     chat_id,
     `📖 *Правила игры МАФИЯ*\n\n` +
     `*Цель игры:*\n` +
@@ -131,6 +177,7 @@ async function handleHelp(update) {
     `/start — Главное меню\n` +
     `/help — Правила игры\n` +
     `/leave — Выйти из комнаты`,
+    keyboard,
     { parse_mode: 'Markdown' }
   );
 }
@@ -141,13 +188,15 @@ async function handleHelp(update) {
 async function handleLeave(update) {
   const { user, chat_id } = update;
   
+  await deleteLastMessage(chat_id);
+  
   const result = roomManager.leaveRoom(user.id);
   
   if (result.success) {
-    await api.sendMessage(chat_id, `${EMOJI.DOOR} Вы вышли из комнаты.`);
     userStates.set(user.id, { state: STATES.MAIN_MENU, data: {} });
+    await handleStart(update, false);
   } else {
-    await api.sendMessage(chat_id, `❌ ${result.error}`);
+    await sendAndSave(chat_id, `❌ ${result.error}`);
   }
 }
 
@@ -157,15 +206,17 @@ async function handleLeave(update) {
 async function handleCreateRoom(update) {
   const { user, chat_id } = update;
   
+  await deleteLastMessage(chat_id);
+  
   const keyboard = new Keyboard()
     .callback('🔓 Публичная', 'room_create_public')
     .newRow()
     .callback('🔒 Приватная', 'room_create_private')
     .newRow()
-    .callback('❌ Отмена', 'cancel')
+    .callback(`${EMOJI.BACK} Назад`, 'main_menu')
     .build();
   
-  await api.sendMessageWithButtons(
+  await sendAndSave(
     chat_id,
     '🏠 *Создание комнаты*\n\nВыберите тип комнаты:',
     keyboard
@@ -176,6 +227,8 @@ async function handleCreateRoom(update) {
  * Создание публичной комнаты
  */
 async function handleCreatePublicRoom(update, userId, chatId) {
+  await deleteLastMessage(chatId);
+  
   const result = roomManager.createRoom(
     userId,
     update.user.name,
@@ -184,7 +237,7 @@ async function handleCreatePublicRoom(update, userId, chatId) {
   );
   
   if (!result.success) {
-    await api.sendMessage(chatId, `❌ ${result.error}`);
+    await sendAndSave(chatId, `❌ ${result.error}`);
     return;
   }
   
@@ -197,6 +250,8 @@ async function handleCreatePublicRoom(update, userId, chatId) {
  * Создание приватной комнаты
  */
 async function handleCreatePrivateRoom(update, userId, chatId) {
+  await deleteLastMessage(chatId);
+  
   const result = roomManager.createRoom(
     userId,
     update.user.name,
@@ -205,7 +260,7 @@ async function handleCreatePrivateRoom(update, userId, chatId) {
   );
   
   if (!result.success) {
-    await api.sendMessage(chatId, `❌ ${result.error}`);
+    await sendAndSave(chatId, `❌ ${result.error}`);
     return;
   }
   
@@ -237,26 +292,50 @@ async function sendRoomInfo(chatId, room, userId, showCode = false) {
   
   const keyboard = new Keyboard();
   
+  // Кнопка обновления для всех
+  keyboard.callback(`${EMOJI.REFRESH} Обновить`, 'room_refresh');
+  keyboard.newRow();
+  
   if (isOwner && room.phase === PHASES.WAITING) {
     if (room.canStart()) {
       keyboard.callback(`${EMOJI.PLAY} Начать игру`, 'game_start');
       keyboard.newRow();
     }
-    keyboard.callback(`${EMOJI.USERS} Кикнуть игрока`, 'room_kick_menu');
-    keyboard.newRow();
+    if (info.players.length > 1) {
+      keyboard.callback(`${EMOJI.USERS} Кикнуть игрока`, 'room_kick_menu');
+      keyboard.newRow();
+    }
   }
   
   keyboard.callback(`${EMOJI.DOOR} Выйти`, 'room_leave');
   
-  await api.sendMessageWithButtons(chatId, text, keyboard.build());
+  await sendAndSave(chatId, text, keyboard.build());
+}
+
+/**
+ * Обновление информации о комнате
+ */
+async function handleRefreshRoom(update) {
+  const { user, chat_id } = update;
+  const room = roomManager.getUserRoom(user.id);
+  
+  if (!room) {
+    await handleStart(update);
+    return;
+  }
+  
+  await deleteLastMessage(chat_id);
+  await sendRoomInfo(chat_id, room, user.id, room.isPrivate);
 }
 
 /**
  * Меню кика игроков
  */
 async function showKickMenu(chatId, room, userId) {
+  await deleteLastMessage(chatId);
+  
   if (room.ownerId !== userId) {
-    await api.sendMessage(chatId, '❌ Только владелец может кикать игроков.');
+    await sendAndSave(chatId, '❌ Только владелец может кикать игроков.');
     return;
   }
   
@@ -264,7 +343,7 @@ async function showKickMenu(chatId, room, userId) {
     .filter(p => p.userId !== userId);
   
   if (players.length === 0) {
-    await api.sendMessage(chatId, '❌ Нет игроков для кика.');
+    await sendAndSave(chatId, '❌ Нет игроков для кика.');
     return;
   }
   
@@ -275,9 +354,9 @@ async function showKickMenu(chatId, room, userId) {
     keyboard.newRow();
   }
   
-  keyboard.callback('🔙 Назад', 'room_back');
+  keyboard.callback(`${EMOJI.BACK} Назад`, 'room_back');
   
-  await api.sendMessageWithButtons(
+  await sendAndSave(
     chatId,
     '👤 Выберите игрока для кика:',
     keyboard.build()
@@ -291,23 +370,17 @@ async function handleKickPlayer(update, kickerId, targetId, chatId) {
   const room = roomManager.getUserRoom(kickerId);
   
   if (!room) {
-    await api.sendMessage(chatId, '❌ Вы не в комнате.');
+    await sendAndSave(chatId, '❌ Вы не в комнате.');
     return;
   }
   
   const result = roomManager.kickPlayer(kickerId, targetId);
   
   if (result.success) {
-    await api.sendMessage(chatId, `✅ ${result.kickedName} был исключён из комнаты.`);
-    
-    // Уведомляем кикнутого
-    const targetRoom = roomManager.getUserRoom(targetId);
-    if (!targetRoom) {
-      // Отправляем уведомление кикнутому в ЛС
-      await api.sendMessage(targetId, `❌ Вас исключили из комнаты.`);
-    }
+    await api.sendMessage(targetId, `❌ Вас исключили из комнаты.`);
+    await sendRoomInfo(chatId, room, kickerId);
   } else {
-    await api.sendMessage(chatId, `❌ ${result.error}`);
+    await sendAndSave(chatId, `❌ ${result.error}`);
   }
 }
 
@@ -316,12 +389,22 @@ async function handleKickPlayer(update, kickerId, targetId, chatId) {
  */
 async function handleRoomList(update) {
   const { chat_id } = update;
+  
+  await deleteLastMessage(chat_id);
+  
   const rooms = roomManager.getPublicRooms();
   
   if (rooms.length === 0) {
-    await api.sendMessage(
+    const keyboard = new Keyboard()
+      .callback(`${EMOJI.NEW} Создать комнату`, 'room_create')
+      .newRow()
+      .callback(`${EMOJI.BACK} Назад`, 'main_menu')
+      .build();
+    
+    await sendAndSave(
       chat_id,
-      `${EMOJI.LIST} *Список комнат*\n\nНет открытых публичных комнат. Создайте свою!`
+      `${EMOJI.LIST} *Список комнат*\n\nНет открытых публичных комнат. Создайте свою!`,
+      keyboard
     );
     return;
   }
@@ -329,7 +412,7 @@ async function handleRoomList(update) {
   let text = `${EMOJI.LIST} *Список публичных комнат*\n\n`;
   const keyboard = new Keyboard();
   
-  for (const room of rooms.slice(0, 8)) {
+  for (const room of rooms.slice(0, 6)) {
     const playerCount = room.players.length;
     const status = room.phase === PHASES.WAITING ? '⏳' : '🎮';
     text += `${status} ${room.owner.name} — ${playerCount} игроков\n`;
@@ -340,9 +423,11 @@ async function handleRoomList(update) {
     keyboard.newRow();
   }
   
-  keyboard.callback('🔙 Назад', 'main_menu');
+  keyboard.callback(`${EMOJI.REFRESH} Обновить`, 'room_list');
+  keyboard.newRow();
+  keyboard.callback(`${EMOJI.BACK} Назад`, 'main_menu');
   
-  await api.sendMessageWithButtons(chat_id, text, keyboard.build());
+  await sendAndSave(chat_id, text, keyboard.build());
 }
 
 /**
@@ -351,11 +436,18 @@ async function handleRoomList(update) {
 async function handleJoinByCode(update) {
   const { chat_id } = update;
   
+  await deleteLastMessage(chat_id);
+  
   userStates.set(update.user.id, { state: 'waiting_code', data: {} });
   
-  await api.sendMessage(
+  const keyboard = new Keyboard()
+    .callback(`${EMOJI.BACK} Отмена`, 'main_menu')
+    .build();
+  
+  await sendAndSave(
     chat_id,
-    `${EMOJI.KEY} *Вход по коду*\n\nВведите код приватной комнаты:`
+    `${EMOJI.KEY} *Вход по коду*\n\nВведите код приватной комнаты:`,
+    keyboard
   );
 }
 
@@ -363,6 +455,8 @@ async function handleJoinByCode(update) {
  * Присоединение к комнате
  */
 async function handleJoinRoom(update, roomId, userId, chatId) {
+  await deleteLastMessage(chatId);
+  
   const result = roomManager.joinRoom(
     userId,
     update.user.name,
@@ -371,13 +465,12 @@ async function handleJoinRoom(update, roomId, userId, chatId) {
   );
   
   if (!result.success) {
-    await api.sendMessage(chatId, `❌ ${result.error}`);
+    await sendAndSave(chatId, `❌ ${result.error}`);
     return;
   }
   
   userStates.set(userId, { state: STATES.IN_ROOM, data: { roomId: result.room.roomId } });
   
-  await api.sendMessage(chatId, `✅ Вы вошли в комнату!`);
   await sendRoomInfo(chatId, result.room, userId);
 }
 
@@ -388,19 +481,19 @@ async function handleStartGame(update, userId, chatId) {
   const room = roomManager.getUserRoom(userId);
   
   if (!room) {
-    await api.sendMessage(chatId, '❌ Вы не в комнате.');
+    await sendAndSave(chatId, '❌ Вы не в комнате.');
     return;
   }
   
   if (room.ownerId !== userId) {
-    await api.sendMessage(chatId, '❌ Только владелец может начать игру.');
+    await sendAndSave(chatId, '❌ Только владелец может начать игру.');
     return;
   }
   
   const result = room.startGame();
   
   if (!result.success) {
-    await api.sendMessage(chatId, `❌ ${result.error}`);
+    await sendAndSave(chatId, `❌ ${result.error}`);
     return;
   }
   
@@ -456,6 +549,9 @@ async function broadcastGameStatus(room, excludeChatId = null) {
   for (const [playerId, player] of room.players) {
     if (playerId === excludeChatId) continue;
     
+    // Удаляем предыдущее сообщение
+    await deleteLastMessage(playerId);
+    
     let text = '';
     const keyboard = new Keyboard();
     
@@ -475,8 +571,11 @@ async function broadcastGameStatus(room, excludeChatId = null) {
       
       text += `\n⏰ Обсудите, кто может быть мафией!`;
       
+      keyboard.callback(`${EMOJI.REFRESH} Обновить`, 'game_refresh');
+      keyboard.newRow();
+      
       if (player.isAlive) {
-        keyboard.callback('🗳️ Начать голосование', 'vote_start').newRow();
+        keyboard.callback('🗳️ Начать голосование', 'vote_start');
       }
     } else if (room.phase === PHASES.DAY_VOTING) {
       text = `${EMOJI.SUN} *День ${room.day} — Голосование*\n\n`;
@@ -489,6 +588,7 @@ async function broadcastGameStatus(room, excludeChatId = null) {
         }
       }
       
+      keyboard.callback(`${EMOJI.REFRESH} Обновить`, 'game_refresh').newRow();
       keyboard.callback('✅ Завершить голосование', 'vote_end').newRow();
       keyboard.callback('❌ Пропустить', 'vote_skip');
     } else if (room.phase === PHASES.NIGHT) {
@@ -503,11 +603,14 @@ async function broadcastGameStatus(room, excludeChatId = null) {
           }
         }
         
+        keyboard.callback(`${EMOJI.REFRESH} Обновить`, 'game_refresh').newRow();
         keyboard.callback('✅ Пропустить ход', 'night_skip').newRow();
         keyboard.callback('🌅 Завершить ночь', 'night_end');
       } else {
         text = `${EMOJI.MOON} *Ночь ${room.day}*\n\n`;
         text += `Спите спокойно... Или нет? 😈`;
+        
+        keyboard.callback(`${EMOJI.REFRESH} Обновить`, 'game_refresh').newRow();
         
         // Для мирных жителей показываем кнопку завершения
         if (player.isAlive) {
@@ -516,8 +619,23 @@ async function broadcastGameStatus(room, excludeChatId = null) {
       }
     }
     
-    await api.sendMessageWithButtons(playerId, text, keyboard.build());
+    await sendAndSave(playerId, text, keyboard.build());
   }
+}
+
+/**
+ * Обновление статуса игры
+ */
+async function handleGameRefresh(update) {
+  const { user, chat_id } = update;
+  const room = roomManager.getUserRoom(user.id);
+  
+  if (!room) {
+    await handleStart(update);
+    return;
+  }
+  
+  await broadcastGameStatus(room, null);
 }
 
 /**
@@ -535,6 +653,9 @@ async function handleVote(update, voterId, targetId) {
   
   if (result.success) {
     await api.answerCallback(update.id, `✅ Голос записан`);
+    
+    // Обновляем интерфейсы для всех
+    await broadcastGameStatus(room, null);
     
     // Проверяем, все ли проголосовали
     const alivePlayers = room.getAlivePlayers();
@@ -720,20 +841,6 @@ async function handleNightAction(update, actorId, targetId) {
         );
       }
     }
-    
-    // Проверяем, все ли с ночными действиями выполнили их
-    const nightActors = room.getAlivePlayers().filter(
-      p => p.role !== ROLES.CITIZEN && p.role !== ROLES.MAFIA || p.role === ROLES.DON
-    );
-    const actedCount = nightActors.filter(p => p.nightAction).length;
-    
-    // Для мафии - проверяем, выбрал ли кто-то цель
-    const mafiaActors = room.getMafiaPlayers();
-    const mafiaActed = mafiaActors.some(p => p.nightAction);
-    
-    // Упрощённое завершение ночи - после действия любого активного игрока
-    // В полной версии нужен таймер или явное подтверждение
-    
   } else {
     await api.answerCallback(update.id, `❌ ${result.error}`);
   }
@@ -769,10 +876,14 @@ async function handleGameOver(room, winner) {
     text += `${status} ${player.name} — ${MESSAGES.RU[player.role]}\n`;
   }
   
-  await broadcastMessage(room, text);
+  // Кнопка для возврата в меню
+  const keyboard = new Keyboard()
+    .callback(`${EMOJI.BACK} В главное меню`, 'main_menu')
+    .build();
   
-  // Очищаем комнату
   for (const playerId of room.players.keys()) {
+    await deleteLastMessage(playerId);
+    await sendAndSave(playerId, text, keyboard.build());
     userStates.set(playerId, { state: STATES.MAIN_MENU, data: {} });
   }
   
@@ -801,6 +912,10 @@ async function handleCallback(update) {
       await handleStart(update);
       break;
       
+    case 'help':
+      await handleHelp(update);
+      break;
+      
     case 'room_create':
       await handleCreateRoom(update);
       break;
@@ -825,6 +940,10 @@ async function handleCallback(update) {
       await handleLeave(update);
       break;
       
+    case 'room_refresh':
+      await handleRefreshRoom(update);
+      break;
+      
     case 'room_kick_menu':
       const kickRoom = roomManager.getUserRoom(userId);
       if (kickRoom) {
@@ -841,6 +960,10 @@ async function handleCallback(update) {
       
     case 'game_start':
       await handleStartGame(update, userId, chat_id);
+      break;
+      
+    case 'game_refresh':
+      await handleGameRefresh(update);
       break;
       
     case 'vote_start':
@@ -865,20 +988,12 @@ async function handleCallback(update) {
       await handleEndNight(update, userId);
       break;
       
-    case 'cancel':
-      await handleStart(update);
-      break;
-      
     default:
       // Обработка составных действий
       if (action === 'join') {
         await handleJoinRoom(update, args, userId, chat_id);
       } else if (action === 'kick') {
         await handleKickPlayer(update, userId, args, chat_id);
-        const room = roomManager.getUserRoom(userId);
-        if (room) {
-          await sendRoomInfo(chat_id, room, userId);
-        }
       } else if (action === 'vote') {
         await handleVote(update, userId, args);
       } else if (action === 'night') {
@@ -918,14 +1033,18 @@ async function handleMessage(update) {
   
   if (state?.state === 'waiting_code') {
     // Ввод кода приватной комнаты
+    await deleteLastMessage(chat_id);
+    
     const result = roomManager.joinRoom(userId, user.name, user.username, text);
     
     if (result.success) {
       userStates.set(userId, { state: STATES.IN_ROOM, data: { roomId: result.room.roomId } });
-      await api.sendMessage(chat_id, '✅ Вы вошли в комнату!');
       await sendRoomInfo(chat_id, result.room, userId, true);
     } else {
-      await api.sendMessage(chat_id, `❌ ${result.error}`);
+      const keyboard = new Keyboard()
+        .callback(`${EMOJI.BACK} Назад`, 'main_menu')
+        .build();
+      await sendAndSave(chat_id, `❌ ${result.error}`, keyboard);
     }
     
     return;
@@ -949,6 +1068,7 @@ async function handleBlocked(update) {
   // Удаляем пользователя из комнаты, если он в ней
   roomManager.leaveRoom(user_id);
   userStates.delete(user_id);
+  lastMessages.delete(user_id);
 }
 
 /**
