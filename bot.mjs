@@ -16,6 +16,9 @@ import {
 // Токен из переменной окружения
 const TOKEN = process.env.TOKI_BOT_TOKEN;
 
+// Канал для обязательной подписки
+const REQUIRED_CHANNEL = 'mafiainfo'; // @mafiainfo
+
 if (!TOKEN) {
   console.error('Error: TOKI_BOT_TOKEN not set in environment');
   process.exit(1);
@@ -29,6 +32,10 @@ const userStates = new Map(); // userId -> { state, data }
 
 // Хранилище последних сообщений для удаления
 const lastMessages = new Map(); // userId -> messageId
+
+// Кэш проверки подписки (userId -> timestamp)
+const subscriptionCache = new Map();
+const CACHE_DURATION = 5 * 60 * 1000; // 5 минут
 
 // Состояния
 const STATES = {
@@ -77,6 +84,37 @@ const EMOJI = {
 };
 
 /**
+ * Проверка подписки пользователя на канал
+ */
+async function checkSubscription(userId) {
+  // Проверяем кэш
+  const cached = subscriptionCache.get(userId);
+  if (cached && (Date.now() - cached.time) < CACHE_DURATION) {
+    return cached.subscribed;
+  }
+  
+  try {
+    const result = await api.checkChatMember(userId, REQUIRED_CHANNEL);
+    
+    if (result.ok && result.data) {
+      // Статусы, означающие что пользователь подписан
+      const subscribedStatuses = ['member', 'administrator', 'creator'];
+      const isSubscribed = subscribedStatuses.includes(result.data.status);
+      
+      // Сохраняем в кэш
+      subscriptionCache.set(userId, { time: Date.now(), subscribed: isSubscribed });
+      
+      return isSubscribed;
+    }
+    
+    return false;
+  } catch (error) {
+    console.error('Subscription check error:', error);
+    return false;
+  }
+}
+
+/**
  * Отправить сообщение и сохранить ID для последующего удаления
  */
 async function sendAndSave(chatId, text, keyboard = null, options = {}) {
@@ -106,10 +144,41 @@ async function deleteLastMessage(chatId) {
 }
 
 /**
+ * Показать экран требования подписки
+ */
+async function showSubscriptionRequired(chatId) {
+  const keyboard = new Keyboard()
+    .url('📢 Подписаться на канал', `https://toki.biz/${REQUIRED_CHANNEL}`)
+    .newRow()
+    .callback('✅ Я подписался', 'check_subscription')
+    .build();
+  
+  await sendAndSave(
+    chatId,
+    `🔔 *Требуется подписка!*\n\n` +
+    `Для использования бота необходимо подписаться на наш канал:\n\n` +
+    `📢 @${REQUIRED_CHANNEL}\n\n` +
+    `После подписки нажмите кнопку ниже.`,
+    keyboard
+  );
+}
+
+/**
  * Обработка команды /start
  */
 async function handleStart(update, deletePrevious = true) {
   const { user, chat_id } = update;
+  
+  // Проверяем подписку
+  const isSubscribed = await checkSubscription(user.id);
+  
+  if (!isSubscribed) {
+    if (deletePrevious) {
+      await deleteLastMessage(chat_id);
+    }
+    await showSubscriptionRequired(chat_id);
+    return;
+  }
   
   if (deletePrevious) {
     await deleteLastMessage(chat_id);
@@ -149,7 +218,15 @@ async function handleStart(update, deletePrevious = true) {
  * Обработка помощи
  */
 async function handleHelp(update) {
-  const { chat_id } = update;
+  const { user, chat_id } = update;
+  
+  // Проверяем подписку
+  const isSubscribed = await checkSubscription(user.id);
+  if (!isSubscribed) {
+    await deleteLastMessage(chat_id);
+    await showSubscriptionRequired(chat_id);
+    return;
+  }
   
   await deleteLastMessage(chat_id);
   
@@ -188,6 +265,14 @@ async function handleHelp(update) {
 async function handleLeave(update) {
   const { user, chat_id } = update;
   
+  // Проверяем подписку
+  const isSubscribed = await checkSubscription(user.id);
+  if (!isSubscribed) {
+    await deleteLastMessage(chat_id);
+    await showSubscriptionRequired(chat_id);
+    return;
+  }
+  
   await deleteLastMessage(chat_id);
   
   const result = roomManager.leaveRoom(user.id);
@@ -205,6 +290,14 @@ async function handleLeave(update) {
  */
 async function handleCreateRoom(update) {
   const { user, chat_id } = update;
+  
+  // Проверяем подписку
+  const isSubscribed = await checkSubscription(user.id);
+  if (!isSubscribed) {
+    await deleteLastMessage(chat_id);
+    await showSubscriptionRequired(chat_id);
+    return;
+  }
   
   await deleteLastMessage(chat_id);
   
@@ -388,7 +481,15 @@ async function handleKickPlayer(update, kickerId, targetId, chatId) {
  * Список публичных комнат
  */
 async function handleRoomList(update) {
-  const { chat_id } = update;
+  const { user, chat_id } = update;
+  
+  // Проверяем подписку
+  const isSubscribed = await checkSubscription(user.id);
+  if (!isSubscribed) {
+    await deleteLastMessage(chat_id);
+    await showSubscriptionRequired(chat_id);
+    return;
+  }
   
   await deleteLastMessage(chat_id);
   
@@ -434,7 +535,15 @@ async function handleRoomList(update) {
  * Вход по коду
  */
 async function handleJoinByCode(update) {
-  const { chat_id } = update;
+  const { user, chat_id } = update;
+  
+  // Проверяем подписку
+  const isSubscribed = await checkSubscription(user.id);
+  if (!isSubscribed) {
+    await deleteLastMessage(chat_id);
+    await showSubscriptionRequired(chat_id);
+    return;
+  }
   
   await deleteLastMessage(chat_id);
   
@@ -908,6 +1017,16 @@ async function handleCallback(update) {
   await api.answerCallback(update.id);
   
   switch (data) {
+    case 'check_subscription':
+      // Проверка подписки после нажатия кнопки
+      const isNowSubscribed = await checkSubscription(userId);
+      if (isNowSubscribed) {
+        await handleStart(update);
+      } else {
+        await api.answerCallback(update.id, '❌ Вы ещё не подписались на канал');
+      }
+      break;
+      
     case 'main_menu':
       await handleStart(update);
       break;
@@ -1026,6 +1145,14 @@ async function handleMessage(update) {
         await handleLeave(update);
         return;
     }
+  }
+  
+  // Проверяем подписку для всех остальных действий
+  const isSubscribed = await checkSubscription(userId);
+  if (!isSubscribed) {
+    await deleteLastMessage(chat_id);
+    await showSubscriptionRequired(chat_id);
+    return;
   }
   
   // Проверяем состояние пользователя

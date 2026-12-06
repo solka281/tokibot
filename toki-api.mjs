@@ -130,6 +130,12 @@ export class TokiAPI {
   async sendFile(chatId, fileId, text = '', options = {}) {
     return this.sendMessage(chatId, text, { ...options, file_id: fileId });
   }
+
+  // Проверка подписки пользователя на канал
+  async checkChatMember(userId, chatId) {
+    // chatId может быть username канала (например, 'mafiainfo') или числовой ID
+    return this.request('GET', `/chats/${chatId}/members/${userId}`);
+  }
 }
 
 /**
