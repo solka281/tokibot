@@ -19,6 +19,9 @@ const TOKEN = process.env.TOKI_BOT_TOKEN;
 // Канал для обязательной подписки
 const REQUIRED_CHANNEL = 'mafiainfo'; // @mafiainfo
 
+// Включить/выключить проверку подписки
+const CHECK_SUBSCRIPTION = false; // Установить true для включения
+
 if (!TOKEN) {
   console.error('Error: TOKI_BOT_TOKEN not set in environment');
   process.exit(1);
@@ -87,6 +90,11 @@ const EMOJI = {
  * Проверка подписки пользователя на канал
  */
 async function checkSubscription(userId) {
+  // Если проверка отключена, всегда возвращаем true
+  if (!CHECK_SUBSCRIPTION) {
+    return true;
+  }
+  
   // Проверяем кэш
   const cached = subscriptionCache.get(userId);
   if (cached && (Date.now() - cached.time) < CACHE_DURATION) {
